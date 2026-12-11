@@ -26,6 +26,13 @@ the `audit` label (historical umbrella issues are ignored). `.repos[0]` is
 the single repository for this run. If the selector exits non-zero, stop and
 report a failed run; do not substitute a static list.
 
+## Preflight and coverage
+- Before recording this run, read the selected repository's prior `lastError`, `consecutiveFailures`, and `lastSuccessfulAuditAt` from `.state/audit-rotation.json` so the report can flag recurring blockers.
+- Pin the exact target commit with `git rev-parse HEAD` in the audit checkout. Read its CI definitions and list the repository's required checks before reviewing. Verify the checkout remains on that commit.
+- Before filing, run `python3 /home/node/.openclaw/workspace-saffron/dispatch-workflow/scripts/create_audit_issue.py preflight --repo <REPO>`. This creates only missing standard labels and reads them back. If it fails, continue read-only review but record the filing blocker; do not file without preflight.
+- Prefer equivalent completed CI jobs on the exact audited SHA when the pod lacks browsers, Docker, compilers, or other tooling. Do not count skipped, unrelated, or older-commit CI. For npm repositories that require development tools, use the repo's lockfile and `npm ci --include=dev` in the isolated audit checkout, with a development environment for validation. Do not change dependencies to make checks run.
+- A required check that runs and exposes a confirmed, documented defect counts as covered; a check prevented by environment/setup does not. Optional checks are notes, not blockers. On a repeat partial, use the prior audit report and issue references to identify the missing work; only reuse commit-dependent results when the SHA still matches.
+
 ## Dispatch semantics
 - Use `DISPATCH_URL` and `DISPATCH_AGENT_TOKEN` only for Dispatch API access
   needed.
@@ -114,8 +121,7 @@ use `--allow-regression` for ordinary audit findings.
    review loop quotes the ask verbatim and checks whether the expected paths
    overlap the eventual diff; missing or speculative fields can cause valid
    work to be rejected.
-5. **Labels:** `audit`, `status/backlog`, and `priority/p{n}`. Create labels
-   if they don't exist (`gh label create` with appropriate color/description).
+5. **Labels:** `audit`, `status/backlog`, and `priority/p{n}`. The wrapper verifies labels on newly filed or recovered issues. If verification fails, keep and report the issue number or URL and do not refile or reset its workflow status.
 6. **Do not create an umbrella issue.** Each finding is its own issue.
 
 ### Guidelines
@@ -150,12 +156,16 @@ Report back:
 - Record with the selector (use your completion timestamp when available):
 
   ```bash
-  python3 /home/node/.openclaw/workspace-saffron/dispatch-workflow/scripts/select_audit_repos.py record --repo <REPO> --status <completed|partial|failed|skipped> [--error "..."] [--completed-at <ISO-8601>] [--lease-run-at <LEASE_RUN_AT>]
+  python3 /home/node/.openclaw/workspace-saffron/dispatch-workflow/scripts/select_audit_repos.py record --repo <REPO> --status <completed|partial|failed|skipped> [--error "..."] [--completed-at <ISO-8601>] [--lease-run-at <LEASE_RUN_AT>] [--evidence <JSON_FILE>]
   ```
 
-  Use `completed` only when the audit finished normally. Record `partial`
-  when issues were created but the run then errored. Record `failed` when no
-  useful audit completed. Record `skipped` only when explicitly skipped.
+  `completed` requires `--lease-run-at` and `--evidence`. Write the JSON manifest in the run's private temporary workspace with:
+  - `repo`, `lease` (exact lease timestamp), and `sha` (full audited commit SHA).
+  - `surfaces`: specific evidence notes keyed by `code`, `issues`, `pulls`, `dependencies`, `coverage`, `deployment`.
+  - `checks`: one entry per repo-required check, keyed by check name. Each has `source` (`local` or `ci`), `outcome` (`passed` or `failed`), and `reference` (concrete command/result or CI URL). A `failed` outcome needs `finding` (confirmed issue or defect). For `ci`, also supply integer `run_id` and exact `job` name; the recorder verifies its SHA and conclusion against GitHub.
+  - `filing`: verified issue references, deduplicated findings, or why there were no actionable findings.
+
+  Record `partial` when useful work ran but any required evidence or filing verification is missing. Record `failed` when no useful audit completed, and `skipped` only for an explicit skip. If completion evidence is rejected, record the actual blocker instead of retrying or claiming success.
 - Record a result even when the run errors. After recording, read
   `.state/audit-rotation.json` and confirm the selected repo's
   `lastAttemptAt` reflects this run; if recording failed, state that
@@ -172,7 +182,8 @@ Report back:
 ## Report
 Compact bullets, not prose:
 - The selected repo: issues created, deduped, and errors
-- The lease timestamp and final status
+- The audited SHA, required checks verified locally or in CI, optional gaps, lease timestamp, and final status
+- Put a visible **Audit blocked** line if the same required blocker repeats (compare prior `lastError`), or if this repo has never completed after multiple attempts or is over 30 days since its last completed audit. Include the specific next step.
 - No retries are attempted in this mode
 - Use an overall `partial`/`failed` result when the audit did not complete;
   a delivered report alone is not an `ok` audit result
