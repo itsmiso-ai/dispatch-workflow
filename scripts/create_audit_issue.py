@@ -94,6 +94,48 @@ def validate_labels(labels: list[str]) -> None:
             )
 
 
+LABELS = {
+    "audit": ("bfdadc", "Audit, review, or investigation work."),
+    "status/backlog": ("cfd3d7", "Not ready for worker pickup yet."),
+    "priority/p0": ("b60205", "Critical priority."),
+    "priority/p1": ("d93f0b", "High priority."),
+    "priority/p2": ("fbca04", "Normal priority."),
+    "priority/p3": ("0e8a16", "Low priority."),
+}
+
+
+def gh_read(*args):
+    result = subprocess.run([gh_binary(), *args], capture_output=True, text=True, timeout=60)
+    if result.returncode:
+        raise IssueCreateError(result.stderr.strip() or "GitHub lookup failed")
+    return json.loads(result.stdout)
+
+
+def preflight_labels(repo):
+    def available():
+        return {label["name"] for label in gh_read("label", "list", "-R", repo,
+                                                   "--limit", "1000", "--json", "name")}
+
+    missing = LABELS.keys() - available()
+    for name in sorted(missing):
+        color, description = LABELS[name]
+        subprocess.run([gh_binary(), "label", "create", name, "-R", repo,
+                        "--color", color, "--description", description],
+                       capture_output=True, text=True, timeout=30)
+    remaining = LABELS.keys() - available() if missing else set()
+    if remaining:
+        raise IssueCreateError(f"required repository labels unavailable: {', '.join(sorted(remaining))}")
+    return {"repo": repo, "labels": sorted(LABELS)}
+
+
+def verify_filing(repo, locator, labels):
+    issue = gh_read("issue", "view", str(locator), "-R", repo, "--json", "number,url,labels")
+    missing = set(labels) - {label["name"] for label in issue["labels"]}
+    if missing:
+        raise IssueCreateError(f"{issue['url']}: missing labels {', '.join(sorted(missing))}")
+    return issue["number"]
+
+
 def gh_issue_list(repo: str, title: str) -> list[dict[str, Any]]:
     command = [
         gh_binary(),
@@ -200,6 +242,8 @@ def create_issue(args: argparse.Namespace, body: str) -> dict[str, Any]:
         prior = ledger["entries"].get(key)
         if prior and prior.get("runId") == run_id:
             result = dict(prior.get("result") or {})
+            if result.get("filingError"):
+                raise IssueCreateError(result["filingError"])
             result.update({"created": False, "duplicate": True, "ledger": True})
             return result
 
@@ -228,16 +272,26 @@ def create_issue(args: argparse.Namespace, body: str) -> dict[str, Any]:
             recovered = gh_issue_list(args.repo, args.title)
             if recovered:
                 outcome = issue_result(recovered[0], recovered=True)
-                remember(ledger, key, args.repo, args.title, outcome, run_id)
-                save_ledger(args.ledger, ledger)
-                return outcome
+                return record_filing(args, ledger, key, run_id, outcome, recovered[0]["number"])
             raise IssueCreateError(f"GitHub issue create failed: {detail}")
 
         url = next((line.strip() for line in result.stdout.splitlines() if "/issues/" in line), result.stdout.strip())
         outcome = {"created": True, "duplicate": False, "url": url, "title": args.title}
-        remember(ledger, key, args.repo, args.title, outcome, run_id)
-        save_ledger(args.ledger, ledger)
-        return outcome
+        return record_filing(args, ledger, key, run_id, outcome, url)
+
+
+def record_filing(args, ledger, key, run_id, outcome, locator):
+    try:
+        if args.labels:
+            outcome["number"] = verify_filing(args.repo, locator, args.labels)
+            outcome["labelsVerified"] = True
+    except (IssueCreateError, OSError, ValueError, subprocess.SubprocessError) as exc:
+        outcome["filingError"] = f"Issue {locator} may already exist; filing verification failed: {exc}"
+    remember(ledger, key, args.repo, args.title, outcome, run_id)
+    save_ledger(args.ledger, ledger)
+    if outcome.get("filingError"):
+        raise IssueCreateError(outcome["filingError"])
+    return outcome
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -255,6 +309,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["preflight"]:
+        parser = argparse.ArgumentParser(description="Ensure standard audit labels exist")
+        parser.add_argument("--repo", required=True)
+        args = parser.parse_args(argv[1:])
+        try:
+            print(json.dumps(preflight_labels(args.repo), sort_keys=True))
+        except (IssueCreateError, OSError, ValueError, subprocess.SubprocessError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        return 0
     args = build_parser().parse_args(argv)
     try:
         body = read_body(args)

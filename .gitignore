@@ -26,6 +26,7 @@ scripts/*
 !scripts/select_simplify_repo.py
 !scripts/select_audit_repos.py
 !scripts/create_audit_issue.py
+!scripts/audit_evidence.py
 
 # Allow tests.
 !tests/
@@ -33,6 +34,7 @@ tests/*
 !tests/test_audit_decompose.py
 !tests/test_select_audit_repos.py
 !tests/test_create_audit_issue.py
+!tests/test_audit_evidence.py
 
 # Explicit never-track rules.
 HEARTBEAT.md

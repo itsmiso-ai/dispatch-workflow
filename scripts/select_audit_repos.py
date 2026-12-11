@@ -23,6 +23,11 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from .audit_evidence import verify_evidence
+else:
+    from audit_evidence import verify_evidence
+
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_STATE_FILE = ROOT / ".state" / "audit-rotation.json"
@@ -387,6 +392,7 @@ def build_parser() -> argparse.ArgumentParser:
     record.add_argument("--error")
     record.add_argument("--completed-at")
     record.add_argument("--lease-run-at")
+    record.add_argument("--evidence", type=Path, help="Required for a completed result")
 
     release = subparsers.add_parser("release", help="Release an unused selection lease")
     release.add_argument("--repo", required=True)
@@ -404,6 +410,22 @@ def main(argv: list[str] | None = None) -> int:
                 raise SelectorError("--lease-seconds must be positive")
             output = select_repos(args.state_file, args.count, args.lease_seconds)
         elif args.command == "record":
+            if args.status == "completed":
+                if args.evidence is None:
+                    raise SelectorError("completed requires --evidence")
+                try:
+                    evidence = verify_evidence(args.evidence, args.repo, args.lease_run_at)
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    raise SelectorError(f"completion evidence rejected: {exc}") from exc
+                with state_lock(args.state_file):
+                    entry = load_state(args.state_file)["repos"].get(args.repo, {})
+                    if entry.get("leaseRunAt") != args.lease_run_at:
+                        raise SelectorError("completed requires the current audit lease")
+                    output = _record_audit(args.state_file, args.repo, args.status, args.error,
+                                           args.completed_at, args.lease_run_at)
+                output["sha"] = evidence["sha"]
+                print(json.dumps(output, sort_keys=True))
+                return 0
             output = record_audit(
                 args.state_file,
                 args.repo,
