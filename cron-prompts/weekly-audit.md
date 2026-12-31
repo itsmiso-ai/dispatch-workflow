@@ -9,6 +9,11 @@ You are the audit orchestrator. You select one repository with the selector,
 audit it yourself in this turn, record the outcome, and report. Do not spawn
 sub-agents and do not delegate the audit.
 
+Run the phases in order: SELECT (selector lease) → PREFLIGHT (pin the SHA,
+read CI) → AUDIT (inspect, below) → FILE (issues, below) → RECORD (selector
+record) → REPORT. Do not skip RECORD; a delivered report without a recorded
+result is a failed run.
+
 ## Audit selection and recency
 Run this command first and parse its JSON output. The command must run in
 the workflow checkout so the ignored `.state` directory is shared by all
@@ -58,12 +63,6 @@ yarn install --frozen-lockfile --production=false
 Do not upgrade dependencies or commit bootstrap-generated lockfile changes. Preserve any pre-existing user edits. If Hex normalizes lockfile metadata, inspect and undo only the bootstrap-generated delta before validation. Run the repository's standard validation after setup; record any remaining blockers honestly.
 
 
-## Selection semantics
-The audit rotation selector (`select_audit_repos.py`) implements fair oldest-attempt ordering to prevent starvation.
-Selection key is `(lastAttemptAt fallback lastSuccessfulAuditAt fallback datetime.min, repo)`, i.e. repositories are ordered by how long it has been since their last attempt, with deterministic repo tie-break.
-Active lease filtering is preserved. Honest success fields/counters (`lastStatus`, `lastError`, `lastAttemptAt`, `consecutiveFailures`, `lastSuccessfulAuditAt`) are preserved in state and updated on record, but do not influence selection rank.
-This removes the previous chronic-failure demotion (rank 3) that starved repos like pinchflat, ensuring every repository is eventually retried in a full rotation.
-
 ## Audit brief
 You are auditing **<REPO>** for tech debt, security issues, and optimization
 opportunities. This is a recurring audit — focus on actionable findings.
@@ -75,6 +74,10 @@ opportunities. This is a recurring audit — focus on actionable findings.
 - Dependencies (outdated, vulnerable, missing)
 - Test coverage gaps
 - Configuration and deployment concerns
+- Architecture and separation of concerns: layer entanglement, misplaced
+  responsibility, fixes proposed on the wrong side of a boundary. When a
+  finding crosses a module/layer boundary, say in the issue body which side
+  owns the fix.
 
 ### Issue creation rules
 For each finding, create a single GitHub issue directly in the repo. Use the
@@ -103,7 +106,9 @@ use `--allow-regression` for ordinary audit findings.
    title before retrying; never blindly submit the same issue again.
 2. **Title:** concise, action-oriented. Prefix with `[Pn]` where n is 0-3
    (P0 = critical/security, P1 = high, P2 = medium, P3 = low).
-3. **Body must include:**
+3. **Body must include** (these lines are the contract the autonomous review
+   loop consumes — keep each line exactly in this form, one per line, before
+   `**Problem:**`):
    - `Ask: <one imperative sentence>` — one concrete imperative sentence on
      its own line near the top of the issue body. Keep it cleanly quotable;
      do not hedge or combine multiple asks.
@@ -111,23 +116,43 @@ use `--allow-regression` for ordinary audit findings.
      expected to touch. Only list paths supported by the finding's evidence;
      do not speculate. If no path can be named confidently, do not file the
      finding.
+   - `Verify: <commands>` — the exact commands that must pass after the
+     fix, taken from the repository's CI configuration and scoped to this
+     change (for example `npm test -- path/to/test.ts`,
+     `go test ./internal/foo/...`, `mix test path/to_test.exs`, plus the
+     repo's typecheck or lint gate when the change warrants it). Only list
+     commands you ran during validation or read from CI config; never invent
+     commands or flags.
+   - `Build: <setup>` — how a worker gets from a clean checkout to running
+     the `Verify:` commands. Use `Build: standard repo tooling` when CI's
+     normal install step is all that is needed; otherwise give the exact
+     bootstrap commands (as verified for this repo in this audit, e.g. the
+     Pinchflat bootstrap above). Never write `Build:` for steps you did not
+     run or read.
    - `**Problem:**` — what is wrong and why it matters
    - `**Evidence:**` — file paths, line refs, commands proving it
    - `**Acceptance:**` — concrete, checkable done criteria
-4. **Required issue-body shape:** put the two required lines before
+4. **Required issue-body shape:** put the contract lines before
    `**Problem:**`, for example:
 
    ```text
    Ask: Dedupe incidents on the group signature so a re-fire updates the existing issue instead of creating a new one.
    Expected files: internal/delivery/github.go, internal/triage/group.go
+   Verify: go test ./internal/delivery/... ./internal/triage/...
+   Build: standard repo tooling
    ```
 
-   Every issue filed by this audit must contain both lines. The autonomous
+   Every issue filed by this audit must contain all four contract lines. The autonomous
    review loop quotes the ask verbatim and checks whether the expected paths
-   overlap the eventual diff; missing or speculative fields can cause valid
-   work to be rejected.
-5. **Labels:** `audit`, `status/backlog`, and `priority/p{n}`. The wrapper verifies labels on newly filed or recovered issues. If verification fails, keep and report the issue number or URL and do not refile or reset its workflow status.
-6. **Do not create an umbrella issue.** Each finding is its own issue.
+   overlap the eventual diff, and a missing or un-runnable `Verify:` leaves
+   the reviewer nothing to gate on; missing or speculative fields can cause
+   valid work to be rejected.
+5. **Plain English in the body.** Write for an implementing model with no
+   other context: one idea per sentence in the `Ask:`; no relative dates or
+   references ("the recent PR" — name the PR or link it); spell out an
+   acronym on first use. No em-dash-stacked hedging — state the action.
+6. **Labels:** `audit`, `status/backlog`, and `priority/p{n}`. The wrapper verifies labels on newly filed or recovered issues. If verification fails, keep and report the issue number or URL and do not refile or reset its workflow status.
+7. **Do not create an umbrella issue.** Each finding is its own issue.
 
 ### Guidelines
 - Prefer 3-7 high-quality findings over 15 shallow ones.
